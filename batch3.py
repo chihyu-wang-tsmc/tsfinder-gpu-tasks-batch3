@@ -211,11 +211,11 @@ def ends(sides):
 
 def show_model(a, silanol):
     """What the models have found. Returns {reaction: line for the conclusion} where they have found nothing."""
-    from on_model import Search
+    from on_model import REACTANT_SHARES, Search
 
-    form, nothing = (6, -6, -8, -8, -8, -8, -10, -10, -12, 40), {}
+    form, nothing = (6, -6, -8, -8, -8, -14, -8, -10, -10, -12, 40), {}
     print("\n一、AI 模型找到的山口。能障是 eV，從分開的反應物算起")
-    row(form, "反應", "隨機畫", "爬了幾個", "不同的", "兩側接對", "交給 DFT", "eSEN 最低", "UMA 最低", "專案的候選", "備註")
+    row(form, "反應", "隨機畫", "爬了幾個", "不同的", "兩側接對", "最低的找到幾次", "交給 DFT", "eSEN 最低", "UMA 最低", "專案的候選", "備註")
     for short in a.only:
         s = Search(a.out, short, None)
         passes, good, pick, large = s.passes(), s.connecting(), s.found("pick"), s.found("large").get("found", [])
@@ -229,12 +229,15 @@ def show_model(a, silanol):
         while old and old.get("same") in passes:
             old = passes[old["same"]]
         remark = [] if pick else ["還沒做完"]
+        lowest = sorted(q["found"][0]["e"] for share in range(1, REACTANT_SHARES + 1) if (q := s.found(f"large.{share}")).get("found"))
+        if len(lowest) > 1:
+            remark.append(f"大的反應物，最低的兩次差 {(lowest[1] - lowest[0]) * EV:.3f}")
         if old and old.get("verdict") != "yes":
             remark.append(f"專案的候選{old.get('said') or '沒有接對'}")
         if pick and not good:
             nothing[short] = f"爬了 {len(passes)} 個，沒有一個兩側接對，模型沒有找到過渡態"
         row(form, short, str(drawn), str(len(passes)), str(sum("same" not in q for q in passes.values())), str(len(good)),
-            str(pick["first"]) if pick else "", number(barrier(good[0][1]["e"] if good else None, "esen")),
+            str(s.times(good[0][0])) if good else "", str(pick["first"]) if pick else "", number(barrier(good[0][1]["e"] if good else None, "esen")),
             number(barrier(min(uma, default=None), "uma")), number(barrier(old["e"], "esen")) if old and "e" in old else "", "；".join(remark))
     return nothing
 

@@ -5,7 +5,7 @@
   large     大的反應物分子單獨一個，找最低的構形。
   draw      只看反應式，隨機畫出整個山口，把會變的四根鍵固定在 PATTERNS 的長度，放鬆，再隨機轉動能轉的鍵。
   pass      從上面每一個最低的結構出發：爬到真正的山口、數虛頻、往兩側滑下去看接到哪裡。
-  near      在最好的山口附近再找一次，看有沒有更低的，最多三輪。
+  near      在最好的山口附近再找，沒有更低的就停，最多六輪。
   uma       最低的幾個山口用 UMA 再精修一次。兩個模型的看法不同時，兩邊認為低的都交給 DFT。
   complex   兩個反應物靠在一起，找最低的構形。
   pick      挑出要交給 DFT 的結構。
@@ -35,8 +35,8 @@ PATTERNS = dict(
     #      Si9-N27 O11-H75 Si9-O11 N27-H75
     rxn5=((1.06, 1.62, 1.27, 1.03), (1.05, 1.35, 1.18, 1.17), (1.17, 1.17, 1.17, 1.17), (1.10, 1.25, 1.05, 1.22),
           (1.22, 1.10, 1.00, 1.45)))
-SHARES = 2                                      # jobs for every pattern, each with other random numbers
-SIZE = dict(drawings=80, near_drawings=40, conformers=100, rounds=16, calm=3, kicks=32, base=16, keep=4, near_keep=6, uma=8, nears=3)
+SHARES, REACTANT_SHARES = 2, 4                  # jobs for every pattern, and for a reactant, each with other random numbers
+SIZE = dict(drawings=80, near_drawings=40, conformers=100, rounds=16, calm=3, kicks=32, base=16, keep=4, near_keep=6, uma=8, nears=6)
 WINDOW, NEAR_WINDOW = 0.25, 0.10                # eV above the lowest one of a job that is still worth a look
 PATIENCE = 600                                  # s for the drawings of one job; the cage of rxn6 can take 2 s for one
 ROUGH, CLOSE, SIDE = (0.010, 80), (0.003, 150), (0.0005, 800)     # force in Ha/A and steps: all, the lowest, to the end
@@ -362,6 +362,13 @@ class Search:
                 kept.append((name, q))
         return kept
 
+    def times(self, name):
+        """How many climbs, each from random numbers of its own, have ended at this pass. Once is little: then there may
+        be a lower one that nothing has found yet."""
+        q = self.passes()
+        return sum(other == name or p.get("same") == name or p.get("verdict") == "yes" and apart(self.rx, p["x"], q[name]["x"]) < SAME
+                   for other, p in q.items())
+
     def hessian(self, name):
         """The curvature on eSEN that was stored with this result."""
         return np.load(self.folder / f"{name}.npz")["H"].astype(float)
@@ -374,29 +381,28 @@ class Search:
     # ... and what each job does.
 
     def look_alone(self, share, note):
-        """Conformers of the large reactant: random ones from RDKit, or turned from the project's own structure."""
-        starts = [start(f"{self.short}_large")[1]] if share == 1 else [
-            x for x in conformers(self.smiles, self.numbers, SIZE["conformers"], share) if self.right_alone(x)]
-        note(f"  大的反應物，從 {'專案的結構' if share == 1 else f'RDKit 隨機產生的 {len(starts)} 個結構'}出發")
+        """Conformers of the large reactant, from random ones that RDKit makes; the first share has the project's own as well."""
+        starts = [x for x in conformers(self.smiles, self.numbers, SIZE["conformers"], share) if self.right_alone(x)]
+        note(f"  大的反應物，RDKit 隨機產生了 {len(starts)} 個能用的結構")
+        if share == 1:
+            starts.append(start(f"{self.short}_large")[1])
         if not starts:
             return dict(found=[], said="RDKit 畫不出來")
         found = explore(self.pes("esen", True), self.alone, starts, self.right_alone, note, share, SIZE["keep"])
         return dict(found=[dict(x=q.x.tolist(), e=q.e) for q in found])
 
     def finish_alone(self, note):
-        """The lowest conformers of the large reactant, relaxed to the end on both models."""
-        found, kept = [q for share in range(1, SHARES + 1) for q in self.found(f"large.{share}").get("found", [])], []
-        for q in sorted(found, key=lambda q: q["e"]):
-            if len(kept) < SIZE["keep"] and not any(apart(self.alone, q["x"], p["start"]) < SAME for p in kept):
-                kept.append(dict(start=q["x"]))
+        """What all shares have found, searched once more together, and the lowest relaxed to the end on both models."""
+        starts = [np.array(q["x"]) for share in range(1, REACTANT_SHARES + 1) for q in self.found(f"large.{share}").get("found", [])]
+        kept = [dict(start=q.x) for q in explore(self.pes("esen", True), self.alone, starts, self.right_alone, note, 0, SIZE["keep"])]
         for k, p in enumerate(kept):
             for key in MODELS:
-                q = bottom(self.pes(key, True), self.alone, np.array(p["x"] if "x" in p else p["start"]), note)
+                q = bottom(self.pes(key, True), self.alone, np.array(p["x"]) if "x" in p else p["start"], note)
                 p[key] = q["e"]
                 if key == "esen":
                     p.update(x=q["x"], fmax=q["fmax"], settled=q["settled"], n_negative=q["n_negative"])
                     self.store_hessian(f"large.{k}", self.pes(key, True).hessian(np.array(q["x"])))
-            p["hessian"] = f"large.{k}"
+            p.update(hessian=f"large.{k}", start=p["start"].tolist())
         return dict(found=kept, said=f"最低的 {len(kept)} 個構形，eSEN 差 " + "、".join(f"{(p['esen'] - kept[0]['esen']) * EV:.3f}" for p in kept) + " eV")
 
     def goal(self, pattern):
@@ -503,24 +509,27 @@ class Search:
 
     def look_complex(self, share, note):
         """The two reactants next to each other: from the project's own structure, or from where the best passes lead."""
-        small, reactant = np.array(self.rx.parts[1][1]) - 1, self.apart
         starts = [start(f"{self.short}_reactant")[1]] if share == 1 else [
             np.array(side["x"]) for _, q in self.connecting()[:SIZE["uma"]] for side in q["sides"] if side["end"] == "reactant"]
         if not starts:
             return dict(found=[], said="還沒有接對的山口")
+        return dict(found=[dict(x=q.x.tolist(), e=q.e) for q in self.explore_complex(starts, share, note)])
+
+    def explore_complex(self, starts, seed, note):
+        """The small molecule is also turned as a whole now and then, about its oxygen."""
+        small = np.array(self.rx.parts[1][1]) - 1
         oxygen = next(i for i in small if self.rx.symbols[i] == "O")
-        found = explore(self.pes("esen"), reactant, starts, self.right_complex, note, share, SIZE["keep"], loose=(small, oxygen))
-        return dict(found=[dict(x=q.x.tolist(), e=q.e) for q in found])
+        return explore(self.pes("esen"), self.apart, starts, self.right_complex, note, seed, SIZE["keep"], loose=(small, oxygen))
 
     def right_complex(self, x):
         return self.rx.bonded(x) == self.rx.bonds["reactant"] and self.rx.isomer(x) == self.isomer
 
     def finish_complex(self, note):
-        """The project's complex and the lowest one that was found, relaxed to the end on eSEN."""
-        reactant, found = self.apart, [q for share in range(1, SHARES + 1) for q in self.found(f"complex.{share}").get("found", [])]
+        """What all shares have found, searched once more together; the lowest and the project's own, to the end on eSEN."""
+        reactant, found = self.apart, [np.array(q["x"]) for share in range(1, REACTANT_SHARES + 1) for q in self.found(f"complex.{share}").get("found", [])]
         starts, kept = [("project", start(f"{self.short}_reactant")[1])], []
         if found:
-            starts.append(("lowest", np.array(min(found, key=lambda q: q["e"])["x"])))
+            starts += [("lowest", q.x) for q in self.explore_complex(found, 0, note)[:1]]
         for who, x in starts:
             q = bottom(self.pes("esen"), reactant, x, note)
             if any(apart(self.rx, q["x"], p["x"]) < SAME for p in kept):
@@ -566,7 +575,7 @@ class Search:
             return [self.job(f"pass.{title}.{k}", lambda note, x=q["x"], name=f"pass.{title}.{k}": self.climb(name, x, note))
                     for k, q in enumerate(self.found(source).get("found", []), 1)]
 
-        large = [self.job(f"large.{share}", lambda note, share=share: self.look_alone(share, note)) for share in range(1, SHARES + 1)]
+        large = [self.job(f"large.{share}", lambda note, share=share: self.look_alone(share, note)) for share in range(1, REACTANT_SHARES + 1)]
         large.append(self.job("large", self.finish_alone, after=large[:]))
         complexes = [self.job("complex.1", lambda note: self.look_complex(1, note))]
         draws = [(n, share) for share in range(1, SHARES + 1) for n in range(1, len(PATTERNS[self.short]) + 1)]
@@ -590,6 +599,6 @@ class Search:
         if not all(map(over, before)):
             return groups
         uma = [self.job(f"uma.{name[5:]}", lambda note, name=name: self.on_uma(name, note)) for name, _ in self.connecting()[:SIZE["uma"]]]
-        complexes.append(self.job("complex.2", lambda note: self.look_complex(2, note)))
+        complexes += [self.job(f"complex.{share}", lambda note, share=share: self.look_complex(share, note)) for share in range(2, REACTANT_SHARES + 1)]
         last = self.job("complex", self.finish_complex, after=complexes[:])
         return [[self.job("pick", self.pick, after=[*uma, *large, last])], [last], uma, *groups]
