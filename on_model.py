@@ -36,7 +36,7 @@ PATTERNS = dict(
     rxn5=((1.06, 1.62, 1.27, 1.03), (1.05, 1.35, 1.18, 1.17), (1.17, 1.17, 1.17, 1.17), (1.10, 1.25, 1.05, 1.22),
           (1.22, 1.10, 1.00, 1.45)))
 SHARES = 2                                      # jobs for every pattern, each with other random numbers
-SIZE = dict(drawings=80, near_drawings=40, conformers=100, rounds=4, kicks=32, base=16, keep=4, near_keep=6, uma=8, nears=3)
+SIZE = dict(drawings=80, near_drawings=40, conformers=100, rounds=16, calm=3, kicks=32, base=16, keep=4, near_keep=6, uma=8, nears=3)
 WINDOW, NEAR_WINDOW = 0.25, 0.10                # eV above the lowest one of a job that is still worth a look
 PATIENCE = 600                                  # s for the drawings of one job; the cage of rxn6 can take 2 s for one
 ROUGH, CLOSE, SIDE = (0.010, 80), (0.003, 150), (0.0005, 800)     # force in Ha/A and steps: all, the lowest, to the end
@@ -206,10 +206,12 @@ def sift(rx, found, right):
 
 
 def explore(pes, rx, starts, right, note, seed, keep, goal=None, loose=None, window=WINDOW):
-    """The lowest structures that random turns of the bonds lead to, beginning with `starts`; at most `keep` Descents."""
+    """The lowest structures that random turns of the bonds lead to, beginning with `starts`; at most `keep` Descents.
+    It goes on until SIZE["calm"] rounds in a row have found nothing lower, or for SIZE["rounds"]."""
     rng, axes = np.random.default_rng(seed), rotors(rx)
     found = sift(rx, settle(pes, rx, starts, *ROUGH, goal), right)
     note(f"  {len(starts)} 個放鬆後，有 {len(found)} 個不同而且是對的；能轉的鍵有 {len(axes)} 根")
+    calm = 0
     for n in range(SIZE["rounds"] if found else 0):
         new, best = [], found[0].e
         for _ in range(30 * SIZE["kicks"]):
@@ -220,6 +222,9 @@ def explore(pes, rx, starts, right, note, seed, keep, goal=None, loose=None, win
                 new.append(y)
         found = sift(rx, found + settle(pes, rx, new, *ROUGH, goal), right)
         note(f"  第 {n + 1} 輪隨機轉動 {len(new)} 個，最低的又低了 {(best - found[0].e) * EV:.3f} eV，現在有 {len(found)} 個不同的")
+        calm = calm + 1 if (best - found[0].e) * EV < LOWER else 0
+        if calm == SIZE["calm"]:
+            break
     found = [q for q in found if (q.e - found[0].e) * EV < 2 * window][:2 * keep]
     found = sift(rx, settle(pes, rx, [q.x for q in found], *CLOSE, goal), right)
     return [q for q in found if (q.e - found[0].e) * EV < window][:keep]
